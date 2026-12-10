@@ -18,7 +18,6 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 250
-    fail-fast: false
     strategy:
       fail-fast: false
       matrix:
