@@ -1,0 +1,242 @@
+name: Borsuk 20-way exact cover sweep
+
+# 20 parallel public-repo jobs (free tier runners). Each job compiles the
+# exact C++ engine, passes both --audit calibration gates (drift = 0),
+# runs a 3.5-hour checkpointed search wave, dual-verifies any WIN_*.json
+# certificate with the independent Python verifier, and uploads artifacts.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 250
+    fail-fast: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # b(5) <= 11 targets (4 jobs)
+          - name: b5-2layer-code-s11
+            track: cpp
+            dim: 5
+            target: 11
+            layers: 2
+            family: code
+            seed: 11
+          - name: b5-3layer-code-s12
+            track: cpp
+            dim: 5
+            target: 11
+            layers: 3
+            family: code
+            seed: 12
+          - name: b5-2layer-simplex-axis-half-s13
+            track: cpp
+            dim: 5
+            target: 11
+            layers: 2
+            family: simplex-axis-half
+            seed: 13
+          - name: b5-3layer-mixed-s14
+            track: cpp
+            dim: 5
+            target: 11
+            layers: 3
+            family: mixed
+            seed: 14
+          # b(6) <= 30 targets (5 jobs)
+          - name: b6-2layer-simplex-axis-half-s21
+            track: cpp
+            dim: 6
+            target: 30
+            layers: 2
+            family: simplex-axis-half
+            seed: 21
+          - name: b6-3layer-simplex-axis-half-s22
+            track: cpp
+            dim: 6
+            target: 30
+            layers: 3
+            family: simplex-axis-half
+            seed: 22
+          - name: b6-2layer-code-s23
+            track: cpp
+            dim: 6
+            target: 30
+            layers: 2
+            family: code
+            seed: 23
+          - name: b6-3layer-code-s24
+            track: cpp
+            dim: 6
+            target: 30
+            layers: 3
+            family: code
+            seed: 24
+          - name: b6-2layer-roots-s25
+            track: cpp
+            dim: 6
+            target: 30
+            layers: 2
+            family: roots
+            seed: 25
+          # b(7) <= 44 targets (5 jobs)
+          - name: b7-2layer-simplex-axis-half-s31
+            track: cpp
+            dim: 7
+            target: 44
+            layers: 2
+            family: simplex-axis-half
+            seed: 31
+          - name: b7-3layer-simplex-axis-half-s32
+            track: cpp
+            dim: 7
+            target: 44
+            layers: 3
+            family: simplex-axis-half
+            seed: 32
+          - name: b7-2layer-code-s33
+            track: cpp
+            dim: 7
+            target: 44
+            layers: 2
+            family: code
+            seed: 33
+          - name: b7-3layer-code-s34
+            track: cpp
+            dim: 7
+            target: 44
+            layers: 3
+            family: code
+            seed: 34
+          - name: b7-2layer-axis-half-s35
+            track: cpp
+            dim: 7
+            target: 44
+            layers: 2
+            family: axis-half
+            seed: 35
+          # b(8) <= 85 targets: improve Tanaka's 86 (4 jobs)
+          - name: b8-2layer-simplex-axis-half-s41
+            track: cpp
+            dim: 8
+            target: 85
+            layers: 2
+            family: simplex-axis-half
+            seed: 41
+          - name: b8-3layer-simplex-axis-half-s42
+            track: cpp
+            dim: 8
+            target: 85
+            layers: 3
+            family: simplex-axis-half
+            seed: 42
+          - name: b8-2layer-code-s43
+            track: cpp
+            dim: 8
+            target: 85
+            layers: 2
+            family: code
+            seed: 43
+          - name: b8-3layer-mixed-s44
+            track: cpp
+            dim: 8
+            target: 85
+            layers: 3
+            family: mixed
+            seed: 44
+          # Track B: 4D 5-part circumradius R^2 > 773/2500 (2 jobs)
+          - name: trackb-4d-s51
+            track: py
+            dim: 4
+            target: 5
+            layers: 2
+            family: radius
+            seed: 51
+          - name: trackb-4d-s52
+            track: py
+            dim: 4
+            target: 5
+            layers: 2
+            family: radius
+            seed: 52
+    env:
+      OMP_NUM_THREADS: "4"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Compile the exact C++ engine
+        if: matrix.track == 'cpp'
+        run: |
+          g++ -O3 -std=c++17 -fopenmp -Wall -Wextra -Werror -o borsuk_cert src/borsuk_cert.cpp
+          ls -lh borsuk_cert
+
+      - name: Audit the C++ engine (drift = 0 gate)
+        if: matrix.track == 'cpp'
+        run: ./borsuk_cert --audit
+
+      - name: Audit the independent Python verifier (drift = 0 gate)
+        run: python3 verifiers/verify_borsuk_py.py --audit
+
+      - name: Audit Track B (4D calibration gates)
+        if: matrix.track == 'py'
+        run: python3 src/borsuk_4d_radius.py --audit
+
+      - name: Run 3.5-hour search wave (C++)
+        if: matrix.track == 'cpp'
+        run: |
+          ./borsuk_cert --mode search \
+            --dim ${{ matrix.dim }} \
+            --target-parts ${{ matrix.target }} \
+            --layers ${{ matrix.layers }} \
+            --family ${{ matrix.family }} \
+            --seconds 12600 \
+            --seed ${{ matrix.seed }} \
+            --out "results/${{ matrix.name }}"
+
+      - name: Run 3.5-hour search wave (Track B)
+        if: matrix.track == 'py'
+        run: |
+          python3 src/borsuk_4d_radius.py \
+            --seconds 12600 \
+            --seed ${{ matrix.seed }} \
+            --out "results/${{ matrix.name }}"
+
+      - name: Dual-verify any WIN certificate (independent Python)
+        if: matrix.track == 'cpp'
+        run: |
+          shopt -s globstar nullglob
+          found=0
+          for f in "results/${{ matrix.name }}"/WIN_*.json; do
+            found=1
+            echo "Dual-verifying $f"
+            python3 verifiers/verify_borsuk_py.py --cert "$f"
+          done
+          echo "win_certificates_found=$found"
+          if [ "$found" = "0" ]; then
+            echo "Search wave completed without beating the standing record (no WIN certificate)."
+          fi
+
+      - name: Report Track B best certified R^2
+        if: matrix.track == 'py'
+        run: |
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("best_certified_R2 =", d["best_certified_R2"])' "results/${{ matrix.name }}/best.json"
+          cat "results/${{ matrix.name }}/SUMMARY.md"
+
+      - name: Upload search artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: borsuk-${{ matrix.name }}
+          path: results/${{ matrix.name }}/**
+          retention-days: 30
+          if-no-files-found: warn

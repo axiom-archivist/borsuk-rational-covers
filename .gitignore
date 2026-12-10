@@ -1,0 +1,11 @@
+# Compiled binaries and build artefacts (never commit)
+borsuk_cert
+*.o
+*.so
+*.a
+__pycache__/
+*.pyc
+
+# Local search outputs (CI uploads these as workflow artefacts instead)
+results/
+results4d/
