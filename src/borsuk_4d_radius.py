@@ -4,22 +4,31 @@
 Author: Yassir Essai <yassirarchivist@proton.me> | MIT License
 
 For a diameter-1 set in R^4 with Jung circumradius R (R^2 <= 2/5), the set
-embeds in the lens B(0,R) intersect B(R e_4, 1).  Splitting the lens into a
-cap {z >= t} and a lower layer {z <= t} and partitioning the horizontal
-directions in R^3 into Voronoi cones gives 5-part covers at squared
-circumradius values R^2 where both layer diameter bounds are < 1.
+embeds in the lens B(0,R) intersect B(R e_4, 1).  Splitting the lens into
+horizontal layers {z <= t} (and optionally a middle belt) and partitioning
+the horizontal directions in R^3 into Voronoi cones gives 5-part covers at
+squared circumradius values R^2 where every layer diameter bound is < 1.
 
-This script searches two-layer 5-part allocations (1+4, 4+1, 2+3, 3+2) over
-simplex-frame, sheared/weighted simplex, rotated simplex and snapped
-spherical-code direction sets in R^3, with rational cut heights.  Cone
-inner-product bounds eta in R^3 are computed by exact brute-force extreme
--ray enumeration (cross products of constraint pairs, checked exactly with
-fractions.Fraction), and layer diameter bounds by the exact rational
-subdivision method.  Floating point is used only for screening.
+Soundness (fixed after the pairwise-ray bug): cone inner-product bounds
+eta in R^3 are computed by the Axis Half-Angle certificate over exact
+brute-force extreme rays -- if dot(r_k, w) > 0 for every extreme ray r_k
+and c_sq = min_k (r_k.w)^2 / (|r_k|^2 |w|^2), then every unit pair in the
+cone has dot >= 2*c_sq - 1, so eta = max(0, 1 - 2*c_sq) is a sound exact
+rational bound.  Pairwise ray dots alone do NOT bound a cone (see the
+broken-frame counterexample gate in --audit).  The 4-cone layer used in
+calibration is a TRUE regular tetrahedron, represented symbolically by its
+exact eta_reg_simplex(3) = sqrt_ceiling(1/3) = 577351/1000000, never by the
+non-regular frame {e_i} U {-(1,1,1)}.
 
-Calibration gates (--audit):
-  * the 1+4 and 4+1 simplex-frame allocations certify at R^2 = 773/2500;
-  * the same allocations are rejected at R^2 = 2/5 (negative control).
+Calibration (--audit), honestly recalibrated with the sound eta:
+  * 1+4 and 4+1 regular-tetrahedron allocations certify at R^2 = 7/25
+    (t = 11/50 resp. -11/50);
+  * the same allocations are rejected at R^2 = 773/2500 and at R^2 = 2/5
+    (a single-cut 1+4 cover cannot certify 773/2500: eta >= 1/sqrt(3)
+    already forces the lower-layer bound above 1 there).
+The search additionally explores 3-layer allocations and snapped spherical
+code partitions, writing the best certified R^2 to best.json/SUMMARY.md.
+Floating point is used only for screening.
 """
 
 import argparse
@@ -75,8 +84,13 @@ def sqrt_ceiling(x, scale=1000000):
     return Fraction(k, scale)
 
 
+# Exact eta for Voronoi cones of a true regular tetrahedron in R^3:
+# eta_reg_simplex(3) = sqrt((3-1)/(3+3)) = sqrt(1/3), ceiling on 10^6 grid.
+ETA_REG_TETRA = sqrt_ceiling(Fraction(1, 3))
+
+
 # ---------------------------------------------------------------------------
-# Exact cone eta in R^3 by brute-force ray enumeration
+# Exact cone eta in R^3: brute-force rays + Axis Half-Angle certificate
 # ---------------------------------------------------------------------------
 
 def cone_rays_3d(gens, i):
@@ -114,33 +128,77 @@ def _det3(a, b, c):
     )
 
 
-def eta_ceiling_3d(gens, scale=1000000):
+def _axis_candidates_3d(gen_i, rays):
+    cands = [tuple(gen_i)]
+    if rays:
+        cands.append(tuple(sum(r[k] for r in rays) for k in range(3)))
+        cands.append(tuple(sum(r[k] / dot(r, r) for r in rays) for k in range(3)))
+    seen = set()
+    out = []
+    for w in cands:
+        if w not in seen and any(x != 0 for x in w):
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+def eta_sound_cone_3d(gens, i):
+    """Sound eta bound for cone i via the Axis Half-Angle certificate.
+
+    Returns 1 if the cone is non-pointed (contains a line, hence antipodal
+    unit pairs) -- this covers every cone from <= 3 generators in R^3.
+    Returns 0 for an empty cone.  Otherwise the minimum over candidate axes
+    of max(0, 1 - 2*c_sq); 1 if no candidate axis is valid (conservative).
+    """
     if len(gens) == 1:
-        return Fraction(1)  # one cone = whole R^3, u.v >= -1
-    best = Fraction(0)
-    for i in range(len(gens)):
-        # If this cone's constraint rows do not span R^3, the cone contains
-        # a line through the origin, hence antipodal unit vectors, so its
-        # eta is exactly 1.  (This covers generator counts <= 3 in R^3.)
-        gi = gens[i]
-        rows_i = [[gi[k] - gens[j][k] for k in range(3)] for j in range(len(gens)) if j != i]
-        spanned = any(
-            _det3(rows_i[a], rows_i[b], rows_i[c]) != 0
-            for a in range(len(rows_i))
-            for b in range(a + 1, len(rows_i))
-            for c in range(b + 1, len(rows_i))
-        )
-        if not spanned:
-            return Fraction(1)
-        rays = cone_rays_3d(gens, i)
-        norms = [dot(r, r) for r in rays]
-        for a in range(len(rays)):
-            for b in range(a + 1, len(rays)):
-                dt = dot(rays[a], rays[b])
-                if dt >= 0:
-                    continue
-                best = max(best, sqrt_ceiling((dt * dt) / (norms[a] * norms[b]), scale))
-    return best
+        return Fraction(1)
+    gi = gens[i]
+    rows_i = [[gi[k] - gens[j][k] for k in range(3)] for j in range(len(gens)) if j != i]
+    spanned = any(
+        _det3(rows_i[a], rows_i[b], rows_i[c]) != 0
+        for a in range(len(rows_i))
+        for b in range(a + 1, len(rows_i))
+        for c in range(b + 1, len(rows_i))
+    )
+    if not spanned:
+        return Fraction(1)
+    rays = cone_rays_3d(gens, i)
+    if not rays:
+        return Fraction(0)
+    best = None
+    for w in _axis_candidates_3d(gi, rays):
+        ww = dot(w, w)
+        c_sq = None
+        valid = True
+        for r in rays:
+            dr = dot(r, w)
+            if dr <= 0:
+                valid = False
+                break
+            val = (dr * dr) / (dot(r, r) * ww)
+            if c_sq is None or val < c_sq:
+                c_sq = val
+        if not valid:
+            continue
+        eta = 1 - 2 * c_sq
+        if eta < 0:
+            eta = Fraction(0)
+        if best is None or eta < best:
+            best = eta
+    return best if best is not None else Fraction(1)
+
+
+def eta_sound_3d(gens):
+    if len(gens) == 1:
+        return Fraction(1)
+    return max(eta_sound_cone_3d(gens, i) for i in range(len(gens)))
+
+
+def eta_of_layer(gens):
+    """gens=None denotes the symbolic regular-tetrahedron layer."""
+    if gens is None:
+        return ETA_REG_TETRA
+    return eta_sound_3d(gens)
 
 
 # ---------------------------------------------------------------------------
@@ -236,17 +294,28 @@ def layer_bound_adaptive(r2, lo, hi, eta):
     return best, best_s
 
 
-def certify_candidate(r2, t, cap_gens, cap_eta, low_gens, low_eta):
+def certify_layers(r2, layers):
+    """layers: list of dicts with label/gens/eta/lo/hi, bottom to top."""
+    bounds = []
+    all_ok = True
+    for layer in layers:
+        bound, subdiv = layer_bound_adaptive(r2, layer["lo"], layer["hi"], layer["eta"])
+        bounds.append({"label": layer["label"], "bound": bound, "subdiv": subdiv,
+                       "ok": bound < 1})
+        if not bound < 1:
+            all_ok = False
+    return {"ok": all_ok, "bounds": bounds}
+
+
+def _alloc_layers_2layer(r2, t, low_spec, cap_spec):
+    """low_spec/cap_spec: (label, gens_or_None).  Returns layer dicts."""
     rlo, rup = radius_bounds(r2)
-    cap_bound, cap_s = layer_bound_adaptive(r2, t, rup, cap_eta)
-    low_bound, low_s = layer_bound_adaptive(r2, rlo - 1, t, low_eta)
-    return {
-        "ok": cap_bound < 1 and low_bound < 1,
-        "cap_bound": cap_bound,
-        "low_bound": low_bound,
-        "cap_subdiv": cap_s,
-        "low_subdiv": low_s,
-    }
+    return [
+        {"label": low_spec[0], "gens": low_spec[1], "eta": eta_of_layer(low_spec[1]),
+         "lo": rlo - 1, "hi": t},
+        {"label": cap_spec[0], "gens": cap_spec[1], "eta": eta_of_layer(cap_spec[1]),
+         "lo": t, "hi": rup},
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +326,11 @@ def gens_single():
     return [(Fraction(1), Fraction(0), Fraction(0))]
 
 
-def gens_simplex():
+def broken_frame_3d():
+    """{e_i} U {-(1,1,1)}: NOT a regular tetrahedron (norms 1,1,1,sqrt(3)).
+
+    Kept only for the counterexample audit gate.  Never a cover family.
+    """
     return [
         (Fraction(1), Fraction(0), Fraction(0)),
         (Fraction(0), Fraction(1), Fraction(0)),
@@ -272,20 +345,6 @@ def gens_pos_axes():
         (Fraction(0), Fraction(1), Fraction(0)),
         (Fraction(0), Fraction(0), Fraction(1)),
     ]
-
-
-def gens_sheared_simplex(shear):
-    out = []
-    for v in gens_simplex():
-        out.append((v[0] + shear * v[1], v[1], v[2]))
-    return out
-
-
-def gens_weighted_simplex(wy, wz):
-    out = []
-    for v in gens_simplex():
-        out.append((v[0], wy * v[1], wz * v[2]))
-    return out
 
 
 def _snap(vec_f, q):
@@ -334,9 +393,10 @@ def gens_code(m, seed, q=20, steps=250):
     return out
 
 
-def gens_rotated_simplex(seed, q=24):
+def gens_rotated_frame(seed, q=24):
+    """Snapped rotation of the broken frame (a generic 4-point set; its eta
+    is computed soundly from the actual snapped generators)."""
     rng = random.Random(seed)
-    # Random rotation via a matrix with orthonormal columns (Gram-Schmidt).
     cols = []
     for _ in range(3):
         while True:
@@ -351,7 +411,7 @@ def gens_rotated_simplex(seed, q=24):
         cols.append([x * inv for x in v])
     out = []
     seen = set()
-    for v in gens_simplex():
+    for v in broken_frame_3d():
         vf = [float(x) for x in v]
         rot = [sum(cols[k][row] * vf[k] for k in range(3)) for row in range(3)]
         g = _snap(rot, q)
@@ -364,8 +424,26 @@ def gens_rotated_simplex(seed, q=24):
     return out
 
 
+_CODE4_BASE = None
+
+
+def _code4_base():
+    global _CODE4_BASE
+    if _CODE4_BASE is None:
+        _CODE4_BASE = gens_code(4, 20240, q=24)
+    return _CODE4_BASE
+
+
+def _shear(gens, s):
+    return [(v[0] + s * v[1], v[1], v[2]) for v in gens]
+
+
+def _weight(gens, wy, wz):
+    return [(v[0], wy * v[1], wz * v[2]) for v in gens]
+
+
 def family_pool(count, rng):
-    """(label, generators) options with exactly `count` generators."""
+    """(label, generators_or_None) options; None = regular tetrahedron."""
     if count == 1:
         return [("single", gens_single())]
     if count == 2:
@@ -376,15 +454,14 @@ def family_pool(count, rng):
         return [("posaxes", gens_pos_axes()),
                 ("code3", gens_code(3, rng.randrange(1 << 30), q=20))]
     if count == 4:
+        base = _code4_base()
         return [
-            ("simplex", gens_simplex()),
-            ("sheared+1/4", gens_sheared_simplex(Fraction(1, 4))),
-            ("sheared-1/4", gens_sheared_simplex(Fraction(-1, 4))),
-            ("sheared+1/2", gens_sheared_simplex(Fraction(1, 2))),
-            ("weighted(1,3/4,5/4)", gens_weighted_simplex(Fraction(3, 4), Fraction(5, 4))),
-            ("weighted(1,5/4,3/4)", gens_weighted_simplex(Fraction(5, 4), Fraction(3, 4))),
-            ("rotated", gens_rotated_simplex(rng.randrange(1 << 30))),
+            ("reg_tetra", None),
             ("code4", gens_code(4, rng.randrange(1 << 30), q=20)),
+            ("sheared_code4", _shear(base, Fraction(1, 4))),
+            ("sheared_code4-", _shear(base, Fraction(-1, 4))),
+            ("weighted_code4", _weight(base, Fraction(3, 4), Fraction(5, 4))),
+            ("rotated_frame", gens_rotated_frame(rng.randrange(1 << 30))),
         ]
     return []
 
@@ -414,7 +491,7 @@ def layer_sup_float(r2f, lo, hi, eta_f, grid=81):
 # Audit
 # ---------------------------------------------------------------------------
 
-def run_audit(checks_out=None):
+def run_audit():
     ok = True
 
     def check(name, cond, detail=""):
@@ -423,26 +500,36 @@ def run_audit(checks_out=None):
         if not cond:
             ok = False
 
-    print("== 4D 5-part radius audit (exact rational) ==")
-    r2_cal = Fraction(773, 2500)
-    r2_neg = Fraction(2, 5)
-    simplex = gens_simplex()
-    eta_simplex = eta_ceiling_3d(simplex)
-    check("4d.simplex_eta", eta_simplex <= Fraction(5, 11) + Fraction(1, 1000000),
-          f"eta(ceil)={eta_simplex} (~{float(eta_simplex):.9f}) <= 5/11 (+1e-6 grid)")
+    print("== 4D 5-part radius audit (exact rational, sound eta) ==")
+    check("4d.regular_tetrahedron_eta",
+          ETA_REG_TETRA == Fraction(577351, 1000000) and ETA_REG_TETRA >= Fraction(577, 1000),
+          f"eta_reg_simplex(3)={ETA_REG_TETRA} (~{float(ETA_REG_TETRA):.9f}) >= 577/1000")
+    broken = broken_frame_3d()
+    eta_broken_last = eta_sound_cone_3d(broken, 3)
+    check("4d.counterexample_broken_frame",
+          eta_broken_last >= Fraction(87, 100),
+          f"sound eta on broken-frame cone C_3 (last generator) = {eta_broken_last} "
+          f"(~{float(eta_broken_last):.9f}) >= 87/100 (pairwise rays suggested 5/11)")
+    r2_cal = Fraction(7, 25)
     allocs = [
-        ("cap1+low4", Fraction(1, 4), gens_single(), Fraction(1), simplex, eta_simplex),
-        ("cap4+low1", Fraction(-1, 4), simplex, eta_simplex, gens_single(), Fraction(1)),
+        ("cap1+low4reg", Fraction(11, 50), ("single", gens_single()), ("reg_tetra", None)),
+        ("cap4reg+low1", Fraction(-11, 50), ("reg_tetra", None), ("single", gens_single())),
     ]
-    for label, t, cap_g, cap_eta, low_g, low_eta in allocs:
-        res = certify_candidate(r2_cal, t, cap_g, cap_eta, low_g, low_eta)
+    # allocs entries are (label, t, cap_spec, low_spec) with cap1+low4 first.
+    for label, t, cap_spec, low_spec in allocs:
+        layers = _alloc_layers_2layer(r2_cal, t, low_spec, cap_spec)
+        res = certify_layers(r2_cal, layers)
+        bounds_txt = ", ".join(
+            f"{b['label']}={b['bound']} (~{float(b['bound']):.9f})" for b in res["bounds"])
         check(f"4d.calibration.{label}", res["ok"],
-              f"R2=773/2500 t={t} cap<={res['cap_bound']} (~{float(res['cap_bound']):.9f}) "
-              f"low<={res['low_bound']} (~{float(res['low_bound']):.9f})")
-        res_neg = certify_candidate(r2_neg, t, cap_g, cap_eta, low_g, low_eta)
-        check(f"4d.negative.{label}", not res_neg["ok"],
-              f"R2=2/5 rejected: cap<={res_neg['cap_bound']} (~{float(res_neg['cap_bound']):.9f}) "
-              f"low<={res_neg['low_bound']} (~{float(res_neg['low_bound']):.9f})")
+              f"R2=7/25 t={t}: {bounds_txt}")
+        for r2_neg, r2_name in [(Fraction(773, 2500), "773/2500"), (Fraction(2, 5), "2/5")]:
+            layers_neg = _alloc_layers_2layer(r2_neg, t, low_spec, cap_spec)
+            res_neg = certify_layers(r2_neg, layers_neg)
+            bounds_txt = ", ".join(
+                f"{b['label']}={b['bound']} (~{float(b['bound']):.9f})" for b in res_neg["bounds"])
+            check(f"4d.negative.{label}.R2={r2_name}", not res_neg["ok"],
+                  f"R2={r2_name} rejected: {bounds_txt}")
     if ok:
         print("AUDIT PASS drift=0")
     else:
@@ -458,21 +545,32 @@ def rat_pair(fr):
     return [fr.numerator, fr.denominator]
 
 
+def _layer_json(layer):
+    if layer["gens"] is None:
+        return {"label": layer["label"], "type": "regular_simplex", "d": 3,
+                "eta": str(layer["eta"])}
+    return {"label": layer["label"], "type": "general", "eta": str(layer["eta"]),
+            "generators": [[rat_pair(x) for x in g] for g in layer["gens"]]}
+
+
 def run_search(seconds, seed, out_dir, smoke=False):
     os.makedirs(out_dir, exist_ok=True)
     rng = random.Random(seed)
     deadline = time.time() + max(1, seconds)
     start = time.time()
     print(f"4d search seconds={seconds} seed={seed} out={out_dir} smoke={smoke}")
-    r2_values = [Fraction(773, 2500), Fraction(31, 100), Fraction(8, 25), Fraction(33, 100),
-                 Fraction(1, 3), Fraction(17, 50), Fraction(7, 20), Fraction(3, 8)]
-    allocations = [(1, 4), (4, 1), (2, 3), (3, 2)]
+    r2_values = [Fraction(7, 25), Fraction(29, 100), Fraction(773, 2500), Fraction(8, 25),
+                 Fraction(33, 100), Fraction(1, 3), Fraction(17, 50), Fraction(3, 8)]
+    allocs_2 = [(4, 1), (1, 4), (3, 2), (2, 3)]  # (k_low, k_cap)
+    allocs_3 = [(3, 1, 1), (1, 3, 1), (1, 1, 3), (1, 2, 2), (2, 2, 1), (2, 1, 2)]  # (low,mid,cap)
     eta_cache = {}
 
     def eta_of(gens):
+        if gens is None:
+            return ETA_REG_TETRA
         key = tuple(gens)
         if key not in eta_cache:
-            eta_cache[key] = eta_ceiling_3d(gens)
+            eta_cache[key] = eta_sound_3d(gens)
         return eta_cache[key]
 
     best_r2 = None
@@ -481,61 +579,73 @@ def run_search(seconds, seed, out_dir, smoke=False):
     tried = 0
     exact_tried = 0
 
-    # Calibration candidates first (exact).
-    simplex = gens_simplex()
-    for label, t, cap_g, cap_eta, low_g, low_eta in (
-        ("cap1+low4", Fraction(1, 4), gens_single(), Fraction(1), simplex, eta_of(simplex)),
-        ("cap4+low1", Fraction(-1, 4), simplex, eta_of(simplex), gens_single(), Fraction(1)),
-    ):
-        res = certify_candidate(Fraction(773, 2500), t, cap_g, cap_eta, low_g, low_eta)
+    def consider_exact(r2, layers, label):
+        nonlocal best_r2, best_info, exact_tried
         exact_tried += 1
-        if res["ok"]:
-            cand = {"label": label, "t": str(t), "cap_bound": str(res["cap_bound"]),
-                    "low_bound": str(res["low_bound"])}
-            if best_r2 is None or Fraction(773, 2500) > best_r2:
-                best_r2 = Fraction(773, 2500)
-                best_info = cand
+        res = certify_layers(r2, layers)
+        if res["ok"] and (best_r2 is None or r2 > best_r2):
+            best_r2 = r2
+            best_info = {"label": label, "r2": str(r2),
+                         "layers": [_layer_json(layer) for layer in layers],
+                         "bounds": [str(b["bound"]) for b in res["bounds"]]}
+            if r2 > Fraction(7, 25):
+                win_path = os.path.join(out_dir, "WIN_4d_5parts.json")
+                with open(win_path, "w", encoding="utf-8") as fh:
+                    json.dump({"kind": "borsuk4d-5part", "R2": rat_pair(r2),
+                               "label": label, "layers": best_info["layers"],
+                               "bounds": best_info["bounds"]}, fh, indent=1)
+                print(f"WIN 4d certified R2={r2} ({float(r2):.6f}) {label}")
+        return res
+
+    # Calibration candidates first (exact).
+    for label, t, cap_spec, low_spec in (
+        ("cap1+low4reg", Fraction(11, 50), ("single", gens_single()), ("reg_tetra", None)),
+        ("cap4reg+low1", Fraction(-11, 50), ("reg_tetra", None), ("single", gens_single())),
+    ):
+        consider_exact(Fraction(7, 25), _alloc_layers_2layer(Fraction(7, 25), t, low_spec, cap_spec), label)
 
     last_progress = time.time()
     while time.time() < deadline:
-        k_cap, k_low = allocations[rng.randrange(len(allocations))]
-        cap_label, cap_gens = rng.choice(family_pool(k_cap, rng))
-        low_label, low_gens = rng.choice(family_pool(k_low, rng))
         r2 = rng.choice(r2_values)
-        t = Fraction(rng.randrange(-45, 46), 100)
-        cap_eta = eta_of(cap_gens)
-        low_eta = eta_of(low_gens)
-        r2f = float(r2)
-        rf = math.sqrt(r2f)
         rlo, rup = radius_bounds(r2)
-        cap_f = layer_sup_float(r2f, float(t), float(rup), float(cap_eta), grid=61)
-        low_f = layer_sup_float(r2f, float(rlo - 1), float(t), float(low_eta), grid=61)
-        fb = max(cap_f, low_f)
+        if rng.random() < 0.25:
+            k_low, k_mid, k_cap = allocs_3[rng.randrange(len(allocs_3))]
+            low_label, low_gens = rng.choice(family_pool(k_low, rng))
+            mid_label, mid_gens = rng.choice(family_pool(k_mid, rng))
+            cap_label, cap_gens = rng.choice(family_pool(k_cap, rng))
+            ks = [rng.randrange(-45, 46), rng.randrange(-45, 46)]
+            t1 = Fraction(min(ks), 100)
+            t2 = Fraction(max(ks), 100)
+            if t1 >= t2:
+                continue
+            layers = [
+                {"label": low_label, "gens": low_gens, "eta": eta_of(low_gens), "lo": rlo - 1, "hi": t1},
+                {"label": mid_label, "gens": mid_gens, "eta": eta_of(mid_gens), "lo": t1, "hi": t2},
+                {"label": cap_label, "gens": cap_gens, "eta": eta_of(cap_gens), "lo": t2, "hi": rup},
+            ]
+            label = f"3layer alloc={k_low}+{k_mid}+{k_cap} low={low_label} mid={mid_label} cap={cap_label}"
+        else:
+            k_low, k_cap = allocs_2[rng.randrange(len(allocs_2))]
+            low_label, low_gens = rng.choice(family_pool(k_low, rng))
+            cap_label, cap_gens = rng.choice(family_pool(k_cap, rng))
+            t = Fraction(rng.randrange(-45, 46), 100)
+            t1 = t2 = t
+            layers = [
+                {"label": low_label, "gens": low_gens, "eta": eta_of(low_gens), "lo": rlo - 1, "hi": t},
+                {"label": cap_label, "gens": cap_gens, "eta": eta_of(cap_gens), "lo": t, "hi": rup},
+            ]
+            label = f"alloc cap={k_cap}({cap_label}) low={k_low}({low_label})"
+        r2f = float(r2)
+        fb = 0.0
+        for layer in layers:
+            fb = max(fb, layer_sup_float(r2f, float(layer["lo"]), float(layer["hi"]),
+                                         float(layer["eta"]), grid=61))
         tried += 1
-        label = f"alloc={k_cap}+{k_low} cap={cap_label} low={low_label} R2={r2} t={t}"
-        near.append((fb, label))
+        near.append((fb, f"{label} R2={r2} cuts={t1},{t2}"))
         near.sort(key=lambda x: x[0])
         del near[20:]
         if fb < 0.998:
-            exact_tried += 1
-            res = certify_candidate(r2, t, cap_gens, cap_eta, low_gens, low_eta)
-            if res["ok"] and (best_r2 is None or r2 > best_r2):
-                best_r2 = r2
-                best_info = {"label": label, "cap_bound": str(res["cap_bound"]),
-                             "low_bound": str(res["low_bound"]),
-                             "cap_generators": [[rat_pair(x) for x in g] for g in cap_gens],
-                             "low_generators": [[rat_pair(x) for x in g] for g in low_gens],
-                             "t": str(t)}
-                if r2 > Fraction(773, 2500):
-                    win_path = os.path.join(out_dir, "WIN_4d_5parts.json")
-                    with open(win_path, "w", encoding="utf-8") as fh:
-                        json.dump({"kind": "borsuk4d-5part", "R2": rat_pair(r2),
-                                   "t": str(t), "label": label,
-                                   "cap_bound": str(res["cap_bound"]),
-                                   "low_bound": str(res["low_bound"]),
-                                   "cap_generators": best_info["cap_generators"],
-                                   "low_generators": best_info["low_generators"]}, fh, indent=1)
-                    print(f"WIN 4d certified R2={r2} ({float(r2):.6f}) {label}")
+            consider_exact(r2, layers, f"{label} R2={r2} cuts={t1},{t2}")
         if time.time() - last_progress > 5.0:
             last_progress = time.time()
             with open(os.path.join(out_dir, "progress.json"), "w", encoding="utf-8") as fh:
@@ -556,7 +666,9 @@ def run_search(seconds, seed, out_dir, smoke=False):
         fh.write("# 4D 5-part radius search summary\n\n")
         fh.write(f"- Seconds run = {elapsed:.3f}, candidates tried = {tried}, exact attempts = {exact_tried}\n")
         fh.write(f"- Best certified R^2 = {best_r2} (~{float(best_r2) if best_r2 else 0:.6f})\n")
-        fh.write(f"- Calibration threshold = 773/2500 (~{773/2500:.6f}); Jung ceiling R^2 <= 2/5\n")
+        fh.write("- Sound calibration R^2 = 7/25 (audit); R^2 = 773/2500 and 2/5 are rejected "
+                 "for the 1+4 / 4+1 regular-tetrahedron allocations (see --audit)\n")
+        fh.write("- All eta values are sound Axis Half-Angle bounds or the exact regular-simplex eta\n")
         if best_info:
             fh.write(f"- Best candidate: {best_info}\n")
         fh.write("\n## Closest near misses (float screening only)\n\n")

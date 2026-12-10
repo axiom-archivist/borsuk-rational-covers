@@ -7,7 +7,15 @@ It re-derives, with fractions.Fraction arithmetic only:
 * cone inner-product bounds eta from exact extreme rays of the Voronoi
   (normal) cones of a generator set, enumerated by an exact double
   description procedure (cones related by a verified signed coordinate
-  permutation are handled through one representative);
+  permutation are handled through one representative), combined with the
+  sound Axis Half-Angle certificate: if dot(r_k, w) > 0 for every extreme
+  ray r_k and c_sq = min_k (r_k.w)^2 / (|r_k|^2 |w|^2), then every unit
+  pair u, v in the cone satisfies u.v >= 2*c_sq - 1 (Cauchy-Schwarz on the
+  components perpendicular to w), so eta = max(0, 1 - 2*c_sq) is a sound
+  exact rational bound.  Pairwise ray dots alone do NOT bound a cone
+  (counterexamples are gated in --audit).  True regular-simplex layers are
+  handled by the exact closed form eta_reg_simplex(d) (see below), never by
+  a rational generator set;
 * squared-diameter bounds for horizontal layers of the Jung lens
   L_n = B(0,R) intersect B(R e_n, 1), R^2 = n / (2(n+1)), by exact rational
   subdivision (the quadratic part of the diameter bound is bilinear on each
@@ -248,43 +256,112 @@ def cone_representatives(gens):
     return reps
 
 
-def eta_ceiling(gens, scale=1000000):
-    """Ceiling (1/scale grid) of the true eta over all cones of gens."""
-    best = Fraction(0)
-    for r in cone_representatives(gens):
-        rays = cone_extreme_rays(gens, r)
-        norms = [dot(ray, ray) for ray in rays]
-        for a in range(len(rays)):
-            for b in range(a + 1, len(rays)):
-                dt = dot(rays[a], rays[b])
-                if dt >= 0:
-                    continue
-                val = (dt * dt) / (norms[a] * norms[b])
-                need = -((-val.numerator * scale * scale) // val.denominator)
-                k = math.isqrt(need)
-                if k * k < need:
-                    k += 1
-                cand = Fraction(k, scale)
-                if cand > best:
-                    best = cand
+def _axis_candidates(gens_i, rays):
+    """Rational candidate axes for the half-angle certificate."""
+    d = len(gens_i)
+    cands = [tuple(gens_i)]
+    if rays:
+        cands.append(tuple(sum(r[k] for r in rays) for k in range(d)))
+        cands.append(tuple(sum(r[k] / dot(r, r) for r in rays) for k in range(d)))
+    seen = set()
+    out = []
+    for w in cands:
+        if w not in seen and any(x != 0 for x in w):
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+def axis_certificate(gens_i, rays, w):
+    """Exact half-angle certificate for one cone along axis w.
+
+    Returns (c_sq, eta_sound) with eta_sound = max(0, 1 - 2*c_sq), or None
+    if some ray has dot(r, w) <= 0 (axis invalid for this cone).  For an
+    empty cone (no rays) every bound is vacuous: returns (1, 0).
+    """
+    if not rays:
+        return Fraction(1), Fraction(0)
+    ww = dot(w, w)
+    if ww == 0:
+        return None
+    c_sq = None
+    for r in rays:
+        dr = dot(r, w)
+        if dr <= 0:
+            return None
+        val = (dr * dr) / (dot(r, r) * ww)
+        if c_sq is None or val < c_sq:
+            c_sq = val
+    eta = 1 - 2 * c_sq
+    return c_sq, (eta if eta > 0 else Fraction(0))
+
+
+def best_axis_certificate(gens_i, rays):
+    """Best (smallest eta) valid axis certificate among the candidates."""
+    best = None
+    for w in _axis_candidates(gens_i, rays):
+        cert = axis_certificate(gens_i, rays, w)
+        if cert is None:
+            continue
+        if best is None or cert[1] < best[1]:
+            best = (cert[0], cert[1], w)
     return best
 
 
-def eta_claim_holds(gens, claim):
-    if claim < 0:
-        return False
-    claim_sq = claim * claim
+def eta_sound(gens):
+    """Sound eta bound over all cones of gens via the half-angle certificate.
+
+    Returns (eta, per_rep) where per_rep is a list of dicts with keys
+    rep, eta, c_sq, axis.  Raises ValueError if some representative cone
+    admits no valid axis (cannot certify).
+    """
+    per_rep = []
+    best = Fraction(0)
     for r in cone_representatives(gens):
         rays = cone_extreme_rays(gens, r)
-        norms = [dot(ray, ray) for ray in rays]
-        for a in range(len(rays)):
-            for b in range(a + 1, len(rays)):
-                dt = dot(rays[a], rays[b])
-                if dt >= 0:
-                    continue
-                if dt * dt > claim_sq * norms[a] * norms[b]:
-                    return False
-    return True
+        cert = best_axis_certificate(gens[r], rays)
+        if cert is None:
+            raise ValueError(f"cone {r} admits no valid half-angle axis")
+        c_sq, eta, w = cert
+        per_rep.append({"rep": r, "eta": eta, "c_sq": c_sq, "axis": w, "rays": rays})
+        if eta > best:
+            best = eta
+    return best, per_rep
+
+
+def eta_claim_holds(gens, claim):
+    """True iff the half-angle certificate proves eta <= claim for all cones."""
+    if claim < 0:
+        return False
+    try:
+        eta, _ = eta_sound(gens)
+    except ValueError:
+        return False
+    return eta <= claim
+
+
+def sqrt_ceiling_fraction(x, scale=1000000):
+    if x <= 0:
+        return Fraction(0)
+    need = -((-x.numerator * scale * scale) // x.denominator)
+    k = math.isqrt(need)
+    if k * k < need:
+        k += 1
+    return Fraction(k, scale)
+
+
+def eta_reg_simplex(d):
+    """Exact worst-case eta for Voronoi cones of a true regular simplex in R^d.
+
+    Extreme rays of one cone are the d rays omitting one vertex each; they
+    are pairwise at cosine -1/d.  Balanced subset sums of rays attain
+    -d/(d+2) (d even) resp. -sqrt((d-1)/(d+3)) (d odd), and these are the
+    exact worst cases.  For odd d the value is irrational; the rational
+    ceiling on a 10^6 grid is returned (a sound upper bound on eta).
+    """
+    if d % 2 == 0:
+        return Fraction(d, d + 2)
+    return sqrt_ceiling_fraction(Fraction(d - 1, d + 3))
 
 
 # --------------------------------------------------------------------------
@@ -397,7 +474,12 @@ def layer_bound(r2, lo, hi, eta, subdiv):
 # Generator families used by the audit (built independently of the C++ ones)
 # --------------------------------------------------------------------------
 
-def simplex_frame(d):
+def broken_simplex_frame(d):
+    """{e_i} U {-(1,...,1)}: NOT a regular simplex (last vector has norm sqrt(d)).
+
+    Kept only for the counterexample audit gates, where the sound certifier
+    must produce a large eta on these cones.  Never used as a cover family.
+    """
     gens = []
     for i in range(d):
         v = [Fraction(0)] * d
@@ -440,51 +522,82 @@ class Audit:
 def run_audit():
     au = Audit()
     print("== Borsuk exact rational audit (independent Python verifier) ==")
-    # (a) Tanaka b(8) <= 86 calibration.
+    # (a) Tanaka b(8) <= 86 calibration, with sound certificates only.
     r2_8 = Fraction(8, 18)
     rlo8, rup8 = radius_bounds(r2_8)
     t = Fraction(81, 200)
     eta_cap_claim = Fraction(7, 9)
     eta_low_claim = Fraction(61, 1000)
-    cap_gens = simplex_frame(7)
     low_gens = axis_half_gens(7, Fraction(59, 25))
-    au.check("tanaka.parts", len(cap_gens) + len(low_gens) == 86,
-             f"cap cones={len(cap_gens)} low cones={len(low_gens)}")
-    try:
-        cap_eta = eta_ceiling(cap_gens)
-        au.check("tanaka.cap_eta", cap_eta <= eta_cap_claim,
-                 f"eta_cap(ceil)={cap_eta} (~{float(cap_eta):.9f}) <= 7/9")
-    except Exception as exc:  # noqa: BLE001 - audit must report, not crash
-        au.check("tanaka.cap_eta", False, f"error: {exc}")
-    try:
-        low_eta = eta_ceiling(low_gens)
-        au.check("tanaka.low_eta", low_eta <= eta_low_claim,
-                 f"mu(ceil)={low_eta} (~{float(low_eta):.9f}) <= 61/1000")
-    except Exception as exc:  # noqa: BLE001
-        au.check("tanaka.low_eta", False, f"error: {exc}")
+    au.check("tanaka.parts", 8 + len(low_gens) == 86,
+             f"cap cones=8 (regular simplex, R^7) low cones={len(low_gens)}")
+    eta_reg7 = eta_reg_simplex(7)
+    au.check("tanaka.cap_eta", eta_reg7 == Fraction(774597, 1000000) and eta_reg7 <= eta_cap_claim,
+             f"eta_reg_simplex(7)={eta_reg7} (~{float(eta_reg7):.9f}) <= 7/9")
     cap_bound = layer_bound(r2_8, t, rup8, eta_cap_claim, 64)
     au.check("tanaka.cap_bound", cap_bound < 1,
-             f"cap d_sq <= {cap_bound} (~{float(cap_bound):.9f})")
+             f"cap d_sq <= {cap_bound} (~{float(cap_bound):.9f}) at claimed eta=7/9")
+    try:
+        low_eta, per_rep = eta_sound(low_gens)
+        by_rep = {entry["rep"]: entry for entry in per_rep}
+        axis_entry = by_rep.get(0)
+        half_entry = by_rep.get(14)
+        au.check("tanaka.axis_eta_sound",
+                 axis_entry is not None and axis_entry["eta"] == Fraction(81, 1331)
+                 and axis_entry["eta"] <= eta_low_claim,
+                 f"axis cone eta_sound={axis_entry['eta'] if axis_entry else None} == 81/1331 <= 61/1000")
+        au.check("tanaka.halfcube_eta_sound",
+                 half_entry is not None and half_entry["eta"] == Fraction(2355, 9317),
+                 f"half-cube cone eta_sound={half_entry['eta'] if half_entry else None} == 2355/9317 "
+                 f"(~{float(half_entry['eta']):.9f}); the axis certificate does NOT recover mu=61/1000 "
+                 f"for half-cube cones (pairwise ray value 255/4234 is not a sound cone bound)")
+        au.check("tanaka.low_eta_sound_overall", low_eta == Fraction(2355, 9317),
+                 f"overall sound eta={low_eta}")
+    except Exception as exc:  # noqa: BLE001 - audit must report, not crash
+        au.check("tanaka.low_eta_sound", False, f"error: {exc}")
     low_bound = layer_bound(r2_8, rlo8 - 1, t, eta_low_claim, 512)
-    au.check("tanaka.low_bound", low_bound <= Fraction(599677, 600000) and low_bound < 1,
-             f"low d_sq <= {low_bound} (~{float(low_bound):.9f}) <= 599677/600000 subdiv=512")
-    # (b) Lassak-style simplex-frame cap sanity checks, n = 5..8.
+    au.check("tanaka.low_bound_at_claimed_mu",
+             low_bound <= Fraction(599677, 600000) and low_bound < 1,
+             f"bound formula at claimed mu=61/1000: low d_sq <= {low_bound} "
+             f"(~{float(low_bound):.9f}) <= 599677/600000 subdiv=512")
+    # (b) Regular-simplex cap sanity checks, n = 5..8.
     t_table = {5: Fraction(7, 20), 6: Fraction(3, 8), 7: Fraction(2, 5), 8: Fraction(81, 200)}
     for n in range(5, 9):
         r2 = Fraction(n, 2 * (n + 1))
         _, rup = radius_bounds(r2)
         claim = Fraction(n - 1, n + 1)
-        gens = simplex_frame(n - 1)
-        try:
-            eta = eta_ceiling(gens)
-            au.check(f"lassak.eta.n{n}", eta <= claim, f"eta(ceil)={eta} (~{float(eta):.9f}) <= {claim}")
-        except Exception as exc:  # noqa: BLE001
-            au.check(f"lassak.eta.n{n}", False, f"error: {exc}")
+        eta_reg = eta_reg_simplex(n - 1)
+        au.check(f"regsimplex.eta.n{n}", eta_reg <= claim,
+                 f"eta_reg_simplex({n - 1})={eta_reg} (~{float(eta_reg):.9f}) <= {claim}")
         bound = layer_bound(r2, t_table[n], rup, claim, 128)
-        au.check(f"lassak.cap.n{n}", bound < 1, f"cap d_sq <= {bound} (~{float(bound):.9f}) at t={t_table[n]}")
+        au.check(f"regsimplex.cap.n{n}", bound < 1,
+                 f"cap d_sq <= {bound} (~{float(bound):.9f}) at t={t_table[n]}")
         witness = 4 * r2
         au.check(f"lassak.onepiece_witness.n{n}", witness > 1 and 2 * r2 < 1,
                  f"4R^2={witness} > 1 (antipodal slice pair in the lens)")
+    # Counterexample gates: pairwise ray dots must NOT be used as a cone bound.
+    try:
+        broken3 = broken_simplex_frame(3)
+        _, per_rep3 = eta_sound(broken3)
+        eta_last3 = {e["rep"]: e["eta"] for e in per_rep3}.get(3)
+        au.check("counterexample.broken_frame_d3", eta_last3 is not None and eta_last3 >= Fraction(87, 100),
+                 f"sound eta on broken-frame cone C_3 (last generator) = {eta_last3} "
+                 f"(~{float(eta_last3):.9f}) >= 87/100 (pairwise rays suggested 5/11)")
+    except Exception as exc:  # noqa: BLE001
+        au.check("counterexample.broken_frame_d3", False, f"error: {exc}")
+    try:
+        broken7 = broken_simplex_frame(7)
+        _, per_rep7 = eta_sound(broken7)
+        eta_last7 = {e["rep"]: e["eta"] for e in per_rep7}.get(7)
+        au.check("counterexample.broken_frame_d7", eta_last7 is not None and eta_last7 >= Fraction(87, 100),
+                 f"sound eta on broken-frame cone C_7 (last generator) = {eta_last7} "
+                 f"(~{float(eta_last7):.9f}) >= 87/100 (pairwise rays suggested 9/55)")
+    except Exception as exc:  # noqa: BLE001
+        au.check("counterexample.broken_frame_d7", False, f"error: {exc}")
+    eta_tetra = eta_reg_simplex(3)
+    au.check("counterexample.regular_tetrahedron",
+             eta_tetra == Fraction(577351, 1000000) and eta_tetra >= Fraction(577, 1000),
+             f"eta_reg_simplex(3)={eta_tetra} (~{float(eta_tetra):.9f}) >= 577/1000")
     # (c) Negative mutation controls.
     bad_t_bound = layer_bound(r2_8, rlo8 - 1, Fraction(1, 2), eta_low_claim, 256)
     au.check("mutation.t_half", not (bad_t_bound < 1),
@@ -494,10 +607,10 @@ def run_audit():
              f"mu=1/10 low bound={bad_mu_bound} (~{float(bad_mu_bound):.9f}) >= 1 (rejected)")
     try:
         bad_gens = axis_half_gens(7, Fraction(1, 2))
-        bad_eta = eta_ceiling(bad_gens)
+        bad_eta, _ = eta_sound(bad_gens)
         bad_a_bound = layer_bound(r2_8, rlo8 - 1, t, bad_eta, 256)
         au.check("mutation.a_half", not (bad_a_bound < 1),
-                 f"a=1/2 eta(ceil)={bad_eta} (~{float(bad_eta):.9f}) low bound={bad_a_bound} "
+                 f"a=1/2 eta_sound={bad_eta} (~{float(bad_eta):.9f}) low bound={bad_a_bound} "
                  f"(~{float(bad_a_bound):.9f}) >= 1 (rejected)")
     except Exception as exc:  # noqa: BLE001
         au.check("mutation.a_half", False, f"error: {exc}")
@@ -540,24 +653,68 @@ def verify_cert(path):
     prev_hi = None
     for idx, layer in enumerate(layers):
         role = layer["role"]
-        key = role + "_generators"
-        if key not in cert:
-            fail(f"missing {key}")
-            continue
-        gens = [[_rat_from_pair(c) for c in g] for g in cert[key]]
-        if len(gens) != int(layer["cones"]):
-            fail(f"{role}: cone count mismatch")
-        total += len(gens)
-        for g in gens:
-            if len(g) != dim - 1:
-                fail(f"{role}: generator dimension mismatch")
-                break
-            if all(x == 0 for x in g):
-                fail(f"{role}: zero generator")
-                break
+        ltype = layer.get("type", "general")
         eta = _rat_from_pair(layer["eta"])
         zlo = _rat_from_pair(layer["z_lo"])
         zhi = _rat_from_pair(layer["z_hi"])
+        cones = int(layer["cones"])
+        if ltype == "regular_simplex":
+            d = dim - 1
+            if cones != d + 1:
+                fail(f"{role}: regular simplex cone count mismatch")
+            eta_reg = eta_reg_simplex(d)
+            if eta < eta_reg:
+                fail(f"{role}: claimed eta={eta} is below regular-simplex eta {eta_reg}")
+            total += cones
+            gens = None
+            if cert.get(role + "_generators") is not None:
+                fail(f"{role}: regular simplex layer must not carry generator vectors")
+        elif ltype == "general":
+            key = role + "_generators"
+            if key not in cert or cert[key] is None:
+                fail(f"missing {key}")
+                continue
+            gens = [[_rat_from_pair(c) for c in g] for g in cert[key]]
+            if len(gens) != cones:
+                fail(f"{role}: cone count mismatch")
+            total += len(gens)
+            for g in gens:
+                if len(g) != dim - 1:
+                    fail(f"{role}: generator dimension mismatch")
+                    break
+                if all(x == 0 for x in g):
+                    fail(f"{role}: zero generator")
+                    break
+            # Witness-axis certificate check (sound proof supplied by the
+            # certificate), plus an independent recomputation of eta_sound.
+            try:
+                witnesses = layer.get("eta_witness_axes")
+                if witnesses is None or len(witnesses) != len(gens):
+                    fail(f"{role}: missing or malformed eta_witness_axes")
+                else:
+                    eta_own, per_rep = eta_sound(gens)
+                    if eta_own > eta:
+                        fail(f"{role}: claimed eta={eta} is below sound eta {eta_own}")
+                    for entry in per_rep:
+                        rep = entry["rep"]
+                        w = tuple(_rat_from_pair(c) for c in witnesses[rep])
+                        if all(x == 0 for x in w):
+                            fail(f"{role}: zero witness axis for generator {rep}")
+                            break
+                        cert_check = axis_certificate(gens[rep], entry["rays"], w)
+                        if cert_check is None:
+                            fail(f"{role}: witness axis for generator {rep} is invalid (some ray dot <= 0)")
+                            break
+                        c_sq, eta_w = cert_check
+                        if eta_w > eta:
+                            fail(f"{role}: witness axis for generator {rep} proves only eta {eta_w} > claimed {eta}")
+                            break
+            except Exception as exc:  # noqa: BLE001
+                fail(f"{role}: eta verification error: {exc}")
+                continue
+        else:
+            fail(f"{role}: unknown layer type {ltype!r}")
+            continue
         if idx == 0 and zlo != rlo - 1:
             fail("first layer lo is not Rlo-1")
         if idx == len(layers) - 1 and zhi != rup:
@@ -570,17 +727,11 @@ def verify_cert(path):
         stated = Fraction(int(layer["bound_num"]), int(layer["bound_den"]))
         if not stated < 1:
             fail(f"{role}: stated bound is not < 1")
-        try:
-            if not eta_claim_holds(gens, eta):
-                fail(f"{role}: claimed eta={eta} is below the true cone eta")
-        except Exception as exc:  # noqa: BLE001
-            fail(f"{role}: eta verification error: {exc}")
-            continue
         bound = layer_bound(r2, zlo, zhi, eta, int(layer["subdivisions"]))
         if not bound < 1:
             fail(f"{role}: independent bound {bound} (~{float(bound):.9f}) is not < 1")
         else:
-            print(f"  layer {role}: cones={len(gens)} eta={eta} independent bound={bound} "
+            print(f"  layer {role}: type={ltype} cones={cones} eta={eta} independent bound={bound} "
                   f"(~{float(bound):.9f}) subdivisions={layer['subdivisions']}")
     if total != int(cert["total_parts"]):
         fail("total_parts mismatch")

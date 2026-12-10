@@ -6,12 +6,20 @@
 // with __int128 rational arithmetic (no floating point is trusted):
 //   1. Cone inner-product bounds.  For a finite generator set G in R^d the
 //      Voronoi (normal) cones C_i = {u : u.g_i >= u.g_j for all j} cover R^d.
-//      eta_i = -min{u.v : u,v in C_i, |u|=|v|=1} is certified from the exact
-//      extreme rays of C_i, enumerated by an exact-rational double
-//      description (DD) algorithm.  Cones related by an explicit signed
-//      permutation of coordinates that preserves G as a set share the same
-//      eta, so DD is run on orbit representatives only (the permutation is
-//      verified against the whole set).
+//      Extreme rays of C_i are enumerated by an exact-rational double
+//      description (DD) algorithm, and eta_i is bounded by the Axis
+//      Half-Angle certificate: if dot(r_k, w) > 0 for every extreme ray r_k
+//      and c_sq = min_k (r_k.w)^2 / (|r_k|^2 |w|^2), then every unit pair
+//      u, v in C_i satisfies u.v >= 2*c_sq - 1 (Cauchy-Schwarz on the
+//      components perpendicular to w), so eta_i <= max(0, 1 - 2*c_sq) with
+//      exact rational arithmetic.  (Pairwise ray dots alone do NOT bound a
+//      cone: positive combinations of rays can be far more obtuse.)
+//      Cones related by an explicit signed permutation of coordinates that
+//      preserves G as a set share one representative computation (the
+//      permutation is verified against the whole set), and the witness
+//      axis w is transported by the same permutation.  True regular-simplex
+//      layers use the exact closed form eta_reg_simplex(d) instead of any
+//      rational generator set.
 //   2. Lens layer bounds.  For the Jung lens
 //      L_n = B(0,R) intersect B(R e_n, 1), R^2 = n/(2(n+1)), and a layer
 //      z in [lo,hi] whose directions lie in one cone with u.v >= -eta, every
@@ -454,100 +462,149 @@ static std::optional<SignedPerm> findTransform(const std::vector<Vec>& gens, int
 struct OrbitInfo {
     std::vector<int> reps;
     std::vector<int> repOf;
+    std::vector<SignedPerm> transformOf;  // transformOf[i] maps repOf[i] -> i
 };
 static OrbitInfo computeOrbits(const std::vector<Vec>& gens,
                                const std::chrono::steady_clock::time_point* deadline = nullptr) {
     OrbitInfo oi;
     oi.repOf.assign(gens.size(), -1);
+    oi.transformOf.resize(gens.size());
     for (size_t i = 0; i < gens.size(); ++i) {
         bool placed = false;
         for (int r : oi.reps) {
             if (deadline && std::chrono::steady_clock::now() > *deadline)
                 throw std::runtime_error("exact attempt deadline exceeded");
-            if (findTransform(gens, r, (int)i, deadline)) { oi.repOf[i] = r; placed = true; break; }
+            auto tr = findTransform(gens, r, (int)i, deadline);
+            if (tr) {
+                oi.repOf[i] = r;
+                oi.transformOf[i] = *tr;
+                placed = true;
+                break;
+            }
         }
-        if (!placed) { oi.reps.push_back((int)i); oi.repOf[i] = (int)i; }
+        if (!placed) {
+            oi.reps.push_back((int)i);
+            oi.repOf[i] = (int)i;
+            SignedPerm id;
+            id.perm.resize(gens[i].size());
+            id.sign.assign(gens[i].size(), 1);
+            for (size_t k = 0; k < gens[i].size(); ++k) id.perm[k] = (int)k;
+            oi.transformOf[i] = id;
+        }
     }
     return oi;
 }
 
-// Exact check that eta_claim bounds every ray pair of every representative
-// cone: for dot < 0 need dot^2 <= eta_claim^2 |r|^2 |s|^2.
-static bool etaClaimValidForRays(const std::vector<Vec>& rays, const Rat& etaClaim) {
-    Rat etaSq = etaClaim * etaClaim;
-    for (size_t i = 0; i < rays.size(); ++i) {
-        Rat ni = dotRat(rays[i], rays[i]);
-        for (size_t j = i + 1; j < rays.size(); ++j) {
-            Rat dt = dotRat(rays[i], rays[j]);
-            if (dt.sign() >= 0) continue;
-            Rat ns = dotRat(rays[j], rays[j]);
-            if (dt * dt > etaSq * ni * ns) return false;
-        }
+// Axis Half-Angle certificate for one cone (see header).  Returns nullopt
+// if some ray has dot(r, w) <= 0 (axis invalid for this cone).
+struct AxisCert {
+    Rat cSq;
+    Rat eta;  // max(0, 1 - 2*cSq)
+    Vec axis;
+};
+static std::optional<AxisCert> axisCertificate(const std::vector<Vec>& rays, const Vec& w) {
+    if (rays.empty()) {
+        AxisCert c;
+        c.cSq = Rat(1);
+        c.eta = Rat(0);
+        c.axis = w;
+        return c;
     }
-    return true;
+    Rat ww = dotRat(w, w);
+    if (ww.isZero()) return std::nullopt;
+    std::optional<Rat> best;
+    for (const auto& r : rays) {
+        Rat dr = dotRat(r, w);
+        if (dr.sign() <= 0) return std::nullopt;
+        Rat v = (dr * dr) / (dotRat(r, r) * ww);
+        if (!best || v < *best) best = v;
+    }
+    AxisCert c;
+    c.cSq = *best;
+    Rat eta = Rat(1) - Rat(2) * (*best);
+    c.eta = eta.sign() > 0 ? eta : Rat(0);
+    c.axis = w;
+    return c;
 }
-// Rational ceiling (on a 1/scale grid) of the true eta of one cone.
-static Rat etaCeilForRays(const std::vector<Vec>& rays, long long scale) {
-    Rat best(0);
-    for (size_t i = 0; i < rays.size(); ++i) {
-        Rat ni = dotRat(rays[i], rays[i]);
-        for (size_t j = i + 1; j < rays.size(); ++j) {
-            Rat dt = dotRat(rays[i], rays[j]);
-            if (dt.sign() >= 0) continue;
-            Rat ns = dotRat(rays[j], rays[j]);
-            Rat val = (dt * dt) / (ni * ns);
-            Rat cand = sqrtCeilRat(val, scale);
-            if (cand > best) best = cand;
+// Candidate rational axes: the generator itself, the sum of primitive rays,
+// and the 1/|r|^2-weighted sum of rays (all parallel in symmetric cases).
+static std::optional<AxisCert> bestAxisCertificate(const Vec& genI, const std::vector<Vec>& rays) {
+    std::vector<Vec> cands;
+    cands.push_back(genI);
+    if (!rays.empty()) {
+        int d = (int)genI.size();
+        Vec sum(d, Rat(0)), weighted(d, Rat(0));
+        for (const auto& r : rays) {
+            Rat inv = Rat(1) / dotRat(r, r);
+            for (int k = 0; k < d; ++k) {
+                sum[k] += r[k];
+                weighted[k] += r[k] * inv;
+            }
         }
+        cands.push_back(sum);
+        cands.push_back(weighted);
+    }
+    std::optional<AxisCert> best;
+    for (const auto& w : cands) {
+        bool zero = true;
+        for (const auto& x : w) if (!x.isZero()) zero = false;
+        if (zero) continue;
+        auto cert = axisCertificate(rays, w);
+        if (!cert) continue;
+        if (!best || cert->eta < best->eta) best = cert;
     }
     return best;
 }
 struct EtaResult {
-    bool ok = false;          // DD succeeded for every representative
-    Rat etaCeil;              // >= 0, ceiling of true eta over all cones
-    int conesComputed = 0;    // representative cones run through DD
-    long long rayPairs = 0;
+    bool ok = false;                 // DD + axis certificate succeeded for every rep
+    Rat etaSound;                    // max over reps of sound eta (exact rational)
+    std::vector<int> reps;           // orbit representative generator indices, in order
+    std::vector<Rat> etaPerRep;      // sound eta per representative (parallel to reps)
+    std::vector<Vec> witnessAxisPerRep;  // witness axis per representative
+    std::vector<Vec> witnessAxesPerGenerator;  // transported witness axis per generator
+    int conesComputed = 0;
     std::string error;
 };
-// Eta over all cones of a generator set, via orbit representatives.
-static EtaResult etaForGenerators(const std::vector<Vec>& gens, long long scale = 1000000,
+// Sound eta over all cones of a generator set, via orbit representatives.
+static EtaResult etaForGenerators(const std::vector<Vec>& gens,
                                   const std::chrono::steady_clock::time_point* deadline = nullptr) {
     EtaResult res;
     try {
         OrbitInfo oi = computeOrbits(gens, deadline);
+        res.reps = oi.reps;
         Rat best(0);
+        std::map<int, Vec> axisByRep;
         for (int r : oi.reps) {
             if (deadline && std::chrono::steady_clock::now() > *deadline)
                 throw std::runtime_error("exact attempt deadline exceeded");
             auto rays = extremeRays(gens, r, deadline);
-            res.rayPairs += (long long)rays.size() * (long long)rays.size();
-            Rat e = etaCeilForRays(rays, scale);
-            if (e > best) best = e;
+            auto cert = bestAxisCertificate(gens[r], rays);
+            if (!cert) throw std::runtime_error("cone admits no valid half-angle axis");
+            res.etaPerRep.push_back(cert->eta);
+            res.witnessAxisPerRep.push_back(cert->axis);
+            axisByRep[r] = cert->axis;
+            if (cert->eta > best) best = cert->eta;
             ++res.conesComputed;
         }
-        res.etaCeil = best;
+        res.witnessAxesPerGenerator.assign(gens.size(), Vec());
+        for (size_t i = 0; i < gens.size(); ++i) {
+            int r = oi.repOf[i];
+            res.witnessAxesPerGenerator[i] = applyPerm(axisByRep[r], oi.transformOf[i]);
+        }
+        res.etaSound = best;
         res.ok = true;
     } catch (const std::exception& ex) {
         res.error = ex.what();
     }
     return res;
 }
-// Verify a claimed eta against every representative cone.
-static bool etaClaimValid(const std::vector<Vec>& gens, const Rat& etaClaim, int* conesOut = nullptr,
-                          const std::chrono::steady_clock::time_point* deadline = nullptr) {
-    try {
-        OrbitInfo oi = computeOrbits(gens, deadline);
-        int c = 0;
-        for (int r : oi.reps) {
-            auto rays = extremeRays(gens, r, deadline);
-            if (!etaClaimValidForRays(rays, etaClaim)) return false;
-            ++c;
-        }
-        if (conesOut) *conesOut = c;
-        return true;
-    } catch (...) {
-        return false;
-    }
+// Exact worst-case eta for Voronoi cones of a true regular simplex in R^d:
+// extreme rays of one cone are pairwise at cosine -1/d, and balanced subset
+// sums attain -d/(d+2) (d even) resp. -sqrt((d-1)/(d+3)) (d odd).  For odd d
+// the rational ceiling on a 10^6 grid is returned (sound upper bound).
+static Rat etaRegSimplexCeil(int d) {
+    if (d % 2 == 0) return Rat::make((i128)d, (i128)(d + 2));
+    return sqrtCeilRat(Rat::make((i128)(d - 1), (i128)(d + 3)), 1000000);
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +775,9 @@ static LayerBoundResult layerBoundAdaptive(const Lens& L, const Rat& lo, const R
 // ---------------------------------------------------------------------------
 // Generator families (exact rational coordinates in R^d).
 // ---------------------------------------------------------------------------
-static std::vector<Vec> simplexFrame(int d) {
+// {e_i} U {-(1,...,1)}: NOT a regular simplex (last vector norm sqrt(d)).
+// Kept only for counterexample audit gates; never used as a cover family.
+static std::vector<Vec> brokenSimplexFrame(int d) {
     std::vector<Vec> g;
     for (int i = 0; i < d; ++i) { Vec v(d, Rat(0)); v[i] = Rat(1); g.push_back(v); }
     g.push_back(Vec(d, Rat(-1)));
@@ -868,21 +927,28 @@ static std::string gensKey(const std::vector<Vec>& gens) {
 // ---------------------------------------------------------------------------
 // Exact certification of a layered cover candidate.
 // ---------------------------------------------------------------------------
+enum class LayerKind { GENS, REG_SIMPLEX };
 struct LayerInput {
     std::string role;  // "cap" | "mid" | "low"
-    std::vector<Vec> gens;
+    LayerKind kind = LayerKind::GENS;
+    int regD = 0;                      // for REG_SIMPLEX: ambient direction dim d
+    std::vector<Vec> gens;             // for GENS
+    std::vector<Vec> witnessAxes;      // for GENS when etaAlreadyVerified
     Rat lo, hi;
     std::optional<Rat> etaClaim;  // if set, verified and used for the bound
-    bool etaAlreadyVerified = false;  // etaClaim just computed from these gens by DD
+    bool etaAlreadyVerified = false;  // etaClaim just computed from these gens (DD + axis)
 };
 struct LayerCert {
     std::string role;
+    LayerKind kind = LayerKind::GENS;
+    int regD = 0;
     int cones = 0;
     Rat etaUsed;
     Rat bound;
     int subdiv = 0;
     bool ok = false;
     std::string error;
+    std::vector<Vec> witnessAxes;  // per-generator witness axes (GENS only)
 };
 static bool certifyLayers(const Lens& lens, const std::vector<LayerInput>& layers,
                           std::vector<LayerCert>& out, int maxSubdiv = 1024,
@@ -892,22 +958,40 @@ static bool certifyLayers(const Lens& lens, const std::vector<LayerInput>& layer
     for (const auto& li : layers) {
         LayerCert c;
         c.role = li.role;
-        c.cones = (int)li.gens.size();
+        c.kind = li.kind;
+        c.regD = li.regD;
         try {
             Rat etaUsed;
-            if (li.etaClaim) {
-                if (!li.etaAlreadyVerified && !etaClaimValid(li.gens, *li.etaClaim, nullptr, deadline)) {
-                    c.error = "claimed eta is below the true cone eta";
-                    c.ok = false; out.push_back(c); all = false; continue;
+            if (li.kind == LayerKind::REG_SIMPLEX) {
+                c.cones = li.regD + 1;
+                Rat etaReg = etaRegSimplexCeil(li.regD);
+                if (li.etaClaim) {
+                    if (etaReg > *li.etaClaim) {
+                        c.error = "claimed eta is below regular-simplex eta";
+                        c.ok = false; out.push_back(c); all = false; continue;
+                    }
+                    etaUsed = *li.etaClaim;
+                } else {
+                    etaUsed = etaReg;
                 }
-                etaUsed = *li.etaClaim;
             } else {
-                EtaResult er = etaForGenerators(li.gens, 1000000, deadline);
-                if (!er.ok) {
-                    c.error = er.error;
-                    c.ok = false; out.push_back(c); all = false; continue;
+                c.cones = (int)li.gens.size();
+                if (li.etaAlreadyVerified && li.etaClaim) {
+                    etaUsed = *li.etaClaim;
+                    c.witnessAxes = li.witnessAxes;
+                } else {
+                    EtaResult er = etaForGenerators(li.gens, deadline);
+                    if (!er.ok) {
+                        c.error = er.error;
+                        c.ok = false; out.push_back(c); all = false; continue;
+                    }
+                    if (li.etaClaim && er.etaSound > *li.etaClaim) {
+                        c.error = "claimed eta is below the sound cone eta";
+                        c.ok = false; out.push_back(c); all = false; continue;
+                    }
+                    etaUsed = li.etaClaim ? *li.etaClaim : er.etaSound;
+                    c.witnessAxes = er.witnessAxesPerGenerator;
                 }
-                etaUsed = er.etaCeil;
             }
             c.etaUsed = etaUsed;
             LayerBoundResult br = layerBoundAdaptive(lens, li.lo, li.hi, etaUsed, maxSubdiv);
@@ -941,51 +1025,88 @@ static bool runAudit() {
         std::cout << "\n";
         if (!cond) ok = false;
     };
+    auto etaForRep = [](const EtaResult& er, int rep) -> std::optional<Rat> {
+        for (size_t i = 0; i < er.reps.size(); ++i)
+            if (er.reps[i] == rep) return er.etaPerRep[i];
+        return std::nullopt;
+    };
     std::cout << "== Borsuk exact rational audit ==\n";
-    // (a) Tanaka b(8) <= 86 calibration.
+    // (a) Tanaka b(8) <= 86 calibration, with sound certificates only.
     {
         Lens L8 = makeLens(8);
         Rat t = Rat::make(81, 200);
         Rat etaCapClaim = Rat::make(7, 9);
         Rat etaLowClaim = Rat::make(61, 1000);
-        auto capGens = simplexFrame(7);
         auto lowGens = axisHalfGens(7, Rat::make(59, 25));
-        check("tanaka.parts", (int)capGens.size() + (int)lowGens.size() == 86,
-              "cap cones=" + std::to_string(capGens.size()) + " low cones=" + std::to_string(lowGens.size()));
-        EtaResult capEta = etaForGenerators(capGens);
-        check("tanaka.cap_eta", capEta.ok && capEta.etaCeil <= etaCapClaim,
-              "eta_cap(ceil)=" + fmtRat(capEta.etaCeil) + " <= 7/9" + (capEta.ok ? "" : " error=" + capEta.error));
-        EtaResult lowEta = etaForGenerators(lowGens);
-        check("tanaka.low_eta", lowEta.ok && lowEta.etaCeil <= etaLowClaim,
-              "mu(ceil)=" + fmtRat(lowEta.etaCeil) + " <= 61/1000" + (lowEta.ok ? "" : " error=" + lowEta.error));
+        check("tanaka.parts", 8 + (int)lowGens.size() == 86,
+              "cap cones=8 (regular simplex, R^7) low cones=" + std::to_string(lowGens.size()));
+        Rat etaReg7 = etaRegSimplexCeil(7);
+        check("tanaka.cap_eta", etaReg7 == Rat::make(774597, 1000000) && etaReg7 <= etaCapClaim,
+              "eta_reg_simplex(7)=" + fmtRat(etaReg7) + " <= 7/9");
         LayerBoundResult capB = layerBoundExact(L8, t, L8.Rup, etaCapClaim, 64);
-        check("tanaka.cap_bound", capB.bound < Rat(1), "cap d_sq <= " + fmtRat(capB.bound) + " subdiv=" + std::to_string(capB.subdiv));
+        check("tanaka.cap_bound", capB.bound < Rat(1),
+              "cap d_sq <= " + fmtRat(capB.bound) + " at claimed eta=7/9 subdiv=" + std::to_string(capB.subdiv));
+        EtaResult lowEta = etaForGenerators(lowGens);
+        auto axisEta = etaForRep(lowEta, 0);
+        auto halfEta = etaForRep(lowEta, 14);
+        check("tanaka.axis_eta_sound",
+              lowEta.ok && axisEta && *axisEta == Rat::make(81, 1331) && *axisEta <= etaLowClaim,
+              "axis cone eta_sound=" + (axisEta ? axisEta->str() : std::string("?")) +
+                  " == 81/1331 <= 61/1000" + (lowEta.ok ? "" : " error=" + lowEta.error));
+        check("tanaka.halfcube_eta_sound",
+              lowEta.ok && halfEta && *halfEta == Rat::make(2355, 9317),
+              "half-cube cone eta_sound=" + (halfEta ? halfEta->str() : std::string("?")) +
+                  " == 2355/9317; the axis certificate does NOT recover mu=61/1000 for "
+                  "half-cube cones (pairwise ray value 255/4234 is not a sound cone bound)");
+        check("tanaka.low_eta_sound_overall", lowEta.ok && lowEta.etaSound == Rat::make(2355, 9317),
+              "overall sound eta=" + fmtRat(lowEta.etaSound));
         Rat loLow = L8.Rlo - Rat(1);
         LayerBoundResult lowB = layerBoundExact(L8, loLow, t, etaLowClaim, 512);
         Rat target = Rat::make(599677, 600000);
-        check("tanaka.low_bound", lowB.bound <= target && lowB.bound < Rat(1),
-              "low d_sq <= " + fmtRat(lowB.bound) + " <= 599677/600000 subdiv=" + std::to_string(lowB.subdiv));
+        check("tanaka.low_bound_at_claimed_mu", lowB.bound <= target && lowB.bound < Rat(1),
+              "bound formula at claimed mu=61/1000: low d_sq <= " + fmtRat(lowB.bound) +
+                  " <= 599677/600000 subdiv=" + std::to_string(lowB.subdiv));
     }
-    // (b) Lassak-style simplex-frame cap sanity checks for n = 5..8, plus the
-    //     explicit 1-piece (whole-lens) antipodal witness 4R^2 > 1.
+    // (b) Regular-simplex cap sanity checks for n = 5..8, plus the explicit
+    //     1-piece (whole-lens) antipodal witness 4R^2 > 1.
     {
         const std::map<int, Rat> tTable = {
             {5, Rat::make(7, 20)}, {6, Rat::make(3, 8)}, {7, Rat::make(2, 5)}, {8, Rat::make(81, 200)}};
         for (int n = 5; n <= 8; ++n) {
             Lens Ln = makeLens(n);
             Rat claim = Rat::make(n - 1, n + 1);
-            auto gens = simplexFrame(n - 1);
-            EtaResult er = etaForGenerators(gens);
-            check("lassak.eta.n" + std::to_string(n), er.ok && er.etaCeil <= claim,
-                  "simplex-frame eta(ceil)=" + fmtRat(er.etaCeil) + " <= " + claim.str());
+            Rat etaReg = etaRegSimplexCeil(n - 1);
+            check("regsimplex.eta.n" + std::to_string(n), etaReg <= claim,
+                  "eta_reg_simplex(" + std::to_string(n - 1) + ")=" + fmtRat(etaReg) + " <= " + claim.str());
             Rat t = tTable.at(n);
             LayerBoundResult cb = layerBoundExact(Ln, t, Ln.Rup, claim, 128);
-            check("lassak.cap.n" + std::to_string(n), cb.bound < Rat(1),
+            check("regsimplex.cap.n" + std::to_string(n), cb.bound < Rat(1),
                   "cap d_sq <= " + fmtRat(cb.bound) + " at t=" + t.str());
             Rat witness = Rat(4) * Ln.R2;  // dist^2 between (R e1,0) and (-R e1,0)
             check("lassak.onepiece_witness.n" + std::to_string(n), witness > Rat(1) && Rat(2) * Ln.R2 < Rat(1),
                   "4R^2=" + witness.str() + " > 1 (antipodal slice pair lies in the lens)");
         }
+    }
+    // Counterexample gates: pairwise ray dots must NOT be used as a cone bound.
+    {
+        auto broken3 = brokenSimplexFrame(3);
+        EtaResult er3 = etaForGenerators(broken3);
+        auto eta3 = etaForRep(er3, 3);
+        check("counterexample.broken_frame_d3",
+              er3.ok && eta3 && *eta3 >= Rat::make(87, 100),
+              "sound eta on broken-frame cone C_3 (last generator) = " +
+                  (eta3 ? fmtRat(*eta3) : std::string("?")) + " >= 87/100 (pairwise rays suggested 5/11)");
+        auto broken7 = brokenSimplexFrame(7);
+        EtaResult er7 = etaForGenerators(broken7);
+        auto eta7 = etaForRep(er7, 7);
+        check("counterexample.broken_frame_d7",
+              er7.ok && eta7 && *eta7 >= Rat::make(87, 100),
+              "sound eta on broken-frame cone C_7 (last generator) = " +
+                  (eta7 ? fmtRat(*eta7) : std::string("?")) + " >= 87/100 (pairwise rays suggested 9/55)");
+        Rat etaTetra = etaRegSimplexCeil(3);
+        check("counterexample.regular_tetrahedron",
+              etaTetra == Rat::make(577351, 1000000) && etaTetra >= Rat::make(577, 1000),
+              "eta_reg_simplex(3)=" + fmtRat(etaTetra) + " >= 577/1000");
     }
     // (c) Negative mutation controls: each must be rejected (bound >= 1).
     {
@@ -1004,9 +1125,9 @@ static bool runAudit() {
         bool rejected = false;
         std::string detail;
         if (badEta.ok) {
-            LayerBoundResult badA = layerBoundExact(L8, loLow, t, badEta.etaCeil, 256);
+            LayerBoundResult badA = layerBoundExact(L8, loLow, t, badEta.etaSound, 256);
             rejected = !(badA.bound < Rat(1));
-            detail = "a=1/2 eta(ceil)=" + fmtRat(badEta.etaCeil) + " low bound=" + fmtRat(badA.bound);
+            detail = "a=1/2 eta_sound=" + fmtRat(badEta.etaSound) + " low bound=" + fmtRat(badA.bound);
         } else {
             detail = "a=1/2 eta computation failed: " + badEta.error;
         }
@@ -1145,9 +1266,20 @@ static bool writeWinFile(const std::string& path, const SearchConfig& cfg, const
     f << " \"layer_bounds\": [";
     for (size_t i = 0; i < certs.size(); ++i) {
         if (i) f << ",";
-        f << "\n  {\"role\": \"" << certs[i].role << "\", \"cones\": " << certs[i].cones
-          << ", \"eta\": " << ratJson(certs[i].etaUsed)
-          << ", \"z_lo\": " << ratJson(layers[i].lo)
+        f << "\n  {\"role\": \"" << certs[i].role << "\""
+          << ", \"type\": \"" << (certs[i].kind == LayerKind::REG_SIMPLEX ? "regular_simplex" : "general") << "\"";
+        if (certs[i].kind == LayerKind::REG_SIMPLEX) f << ", \"d\": " << certs[i].regD;
+        f << ", \"cones\": " << certs[i].cones
+          << ", \"eta\": " << ratJson(certs[i].etaUsed);
+        if (certs[i].kind == LayerKind::GENS) {
+            f << ", \"eta_witness_axes\": [";
+            for (size_t wi = 0; wi < certs[i].witnessAxes.size(); ++wi) {
+                if (wi) f << ",";
+                f << vecJson(certs[i].witnessAxes[wi]);
+            }
+            f << "]";
+        }
+        f << ", \"z_lo\": " << ratJson(layers[i].lo)
           << ", \"z_hi\": " << ratJson(layers[i].hi)
           << ", \"bound_num\": " << certs[i].bound.numStr()
           << ", \"bound_den\": " << certs[i].bound.denStr()
@@ -1156,26 +1288,29 @@ static bool writeWinFile(const std::string& path, const SearchConfig& cfg, const
     f << "\n ],\n";
     // Role-specific generator arrays in layer order: cap, mid (if present), low.
     for (size_t i = 0; i < layers.size(); ++i) {
-        f << " \"" << layers[i].role << "_generators\": " << gensJson(layers[i].gens) << ",\n";
+        if (layers[i].kind == LayerKind::REG_SIMPLEX)
+            f << " \"" << layers[i].role << "_generators\": null,\n";
+        else
+            f << " \"" << layers[i].role << "_generators\": " << gensJson(layers[i].gens) << ",\n";
     }
     f << " \"certified\": true\n}\n";
     return (bool)f;
 }
 
 static std::vector<std::string> allowedTypeNames(const std::string& fam) {
-    if (fam == "simplex-axis-half") return {"simplex", "posaxes", "axis-half", "code"};
-    if (fam == "code") return {"code", "simplex", "axis-half"};
+    if (fam == "simplex-axis-half") return {"regsimplex", "posaxes", "axis-half", "code"};
+    if (fam == "code") return {"code", "regsimplex", "axis-half"};
     if (fam == "axis-half") return {"axis-half", "axis", "half", "code"};
     if (fam == "axis") return {"axis", "code"};
     if (fam == "half") return {"half", "code"};
     if (fam == "cube") return {"cube", "code"};
-    if (fam == "roots") return {"roots", "code", "simplex"};
-    if (fam == "mixed") return {"axis-half", "roots", "axis", "half", "code", "simplex"};
-    if (fam == "simplex") return {"simplex", "code"};
-    return {"code", "simplex", "axis-half", "roots", "axis", "half"};  // general / unknown
+    if (fam == "roots") return {"roots", "code", "regsimplex"};
+    if (fam == "mixed") return {"axis-half", "roots", "axis", "half", "code", "regsimplex"};
+    if (fam == "simplex") return {"regsimplex", "code"};
+    return {"code", "regsimplex", "axis-half", "roots", "axis", "half"};  // general / unknown
 }
 static int fixedTypeCount(const std::string& type, int d, int& n) {
-    if (type == "simplex") return d + 1;
+    if (type == "regsimplex") return d + 1;
     if (type == "posaxes") return d;
     if (type == "axis") return 2 * d;
     if (type == "half") return 1 << (d - 1);
@@ -1305,6 +1440,7 @@ static int runSearch(const SearchConfig& cfg) {
         }
         // Materialise generator sets.
         std::vector<std::vector<Vec>> layerGens(Lcount);
+        std::vector<char> layerIsReg(Lcount, 0);
         std::vector<std::string> layerLabel(Lcount);
         bool badPlan = false;
         for (int li = 0; li < Lcount; ++li) {
@@ -1315,7 +1451,10 @@ static int runSearch(const SearchConfig& cfg) {
                 uint64_t variant = rng() % 64;
                 g = getCode(counts[li], variant);
                 lab += "(M=" + std::to_string(counts[li]) + ",v=" + std::to_string(variant) + ")";
-            } else if (tp == "simplex") g = simplexFrame(d);
+            } else if (tp == "regsimplex") {
+                layerIsReg[li] = 1;
+                lab += "(d=" + std::to_string(d) + ")";
+            }
             else if (tp == "posaxes") g = positiveAxes(d);
             else if (tp == "axis") { Rat a = avals[li].value_or(Rat(2)); g = axisGens(d, a); lab += "(a=" + a.str() + ")"; }
             else if (tp == "half") g = halfCubeGens(d);
@@ -1323,7 +1462,7 @@ static int runSearch(const SearchConfig& cfg) {
             else if (tp == "roots") g = rootsDGens(d);
             else if (tp == "axis-half") { Rat a = avals[li].value_or(Rat::make(59, 25)); g = axisHalfGens(d, a); lab += "(a=" + a.str() + ")"; }
             else badPlan = true;
-            if ((int)g.size() != counts[li] && tp != "code") { /* fixed types: size is the fixed count */ }
+            if (tp != "regsimplex" && (int)g.size() != counts[li] && tp != "code") { /* fixed types: size is the fixed count */ }
             if ((int)g.size() > 127) badPlan = true;  // DD mask limit
             layerGens[li] = g;
             layerLabel[li] = lab;
@@ -1356,7 +1495,9 @@ static int runSearch(const SearchConfig& cfg) {
             for (int li = 0; li < Lcount; ++li) {
                 double hiF = (li < (int)cuts.size()) ? cuts[li].toDouble() : zhi;
                 // layer order in screening: bottom first.  Map layers: li=0 is low.
-                double eta = getEtaFloat(layerGens[li]);
+                double eta = layerIsReg[li]
+                    ? etaRegSimplexCeil(d).toDouble() + 0.002
+                    : getEtaFloat(layerGens[li]);
                 boundsF.push_back(layerBoundFloat(loF, hiF, eta, lens.R2f, lens.Rf, 61));
                 loF = hiF;
             }
@@ -1383,7 +1524,12 @@ static int runSearch(const SearchConfig& cfg) {
             Rat hiCur = (li < (int)cuts.size()) ? cuts[li] : lens.Rup;
             LayerInput in;
             in.role = roles[li];
-            in.gens = layerGens[li];
+            if (layerIsReg[li]) {
+                in.kind = LayerKind::REG_SIMPLEX;
+                in.regD = d;
+            } else {
+                in.gens = layerGens[li];
+            }
             in.lo = loCur;
             in.hi = hiCur;
             inputs.push_back(in);
@@ -1392,16 +1538,18 @@ static int runSearch(const SearchConfig& cfg) {
         // Exact etas (cached by generator key).
         bool etaOkAll = true;
         for (auto& in : inputs) {
+            if (in.kind == LayerKind::REG_SIMPLEX) continue;
             std::string key = gensKey(in.gens);
             auto it = etaExactCache.find(key);
             EtaResult er;
             if (it == etaExactCache.end()) {
-                er = etaForGenerators(in.gens, 1000000, &deadline);
+                er = etaForGenerators(in.gens, &deadline);
                 etaExactCache[key] = er;
             } else er = it->second;
             if (!er.ok) { etaOkAll = false; break; }
-            in.etaClaim = er.etaCeil;
-            in.etaAlreadyVerified = true;  // DD just ran on these exact generators
+            in.etaClaim = er.etaSound;
+            in.witnessAxes = er.witnessAxesPerGenerator;
+            in.etaAlreadyVerified = true;  // DD + axis certificate just ran on these generators
         }
         if (!etaOkAll) continue;
         std::vector<LayerCert> certs;
